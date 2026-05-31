@@ -2,6 +2,8 @@
 #ifndef SMASH_COMMAND_H_
 #define SMASH_COMMAND_H_
 
+#include <list>
+#include <unordered_map>
 #include <vector>
 
 #define COMMAND_MAX_LENGTH (200)
@@ -9,6 +11,8 @@
 
 class Command {
     // TODO: Add your data members
+    char* argv[COMMAND_MAX_ARGS];
+    int argc = 0;
 public:
     Command(const char *cmd_line);
 
@@ -19,14 +23,16 @@ public:
     //virtual void prepare();
     //virtual void cleanup();
     // TODO: Add your extra methods if needed
+    void getArgs(const char *cmd_line);
+    int getArgc() const {return argc;}
+    char* getArgv(int i) {return argv[i];}
 };
 
 class BuiltInCommand : public Command {
 public:
     BuiltInCommand(const char *cmd_line);
 
-    virtual ~BuiltInCommand() {
-    }
+    virtual ~BuiltInCommand() = default;
 };
 
 class ExternalCommand : public Command {
@@ -94,8 +100,9 @@ public:
 };
 
 class ChangeDirCommand : public BuiltInCommand {
-    // TODO: Add your data members public:
-    ChangeDirCommand(const char *cmd_line, char **plastPwd);
+    // TODO: Add your data members
+public:
+    ChangeDirCommand(const char *cmd_line);
 
     virtual ~ChangeDirCommand() {
     }
@@ -107,8 +114,7 @@ class GetCurrDirCommand : public BuiltInCommand {
 public:
     GetCurrDirCommand(const char *cmd_line);
 
-    virtual ~GetCurrDirCommand() {
-    }
+    virtual ~GetCurrDirCommand() = default;
 
     void execute() override;
 };
@@ -117,8 +123,16 @@ class ShowPidCommand : public BuiltInCommand {
 public:
     ShowPidCommand(const char *cmd_line);
 
-    virtual ~ShowPidCommand() {
-    }
+    virtual ~ShowPidCommand() = default;
+
+    void execute() override;
+};
+
+class ChPromptCommand : public BuiltInCommand {
+public:
+    ChPromptCommand(const char *cmd_line);
+
+    virtual ~ChPromptCommand() = default;
 
     void execute() override;
 };
@@ -126,8 +140,9 @@ public:
 class JobsList;
 
 class QuitCommand : public BuiltInCommand {
-    // TODO: Add your data members public:
-    QuitCommand(const char *cmd_line, JobsList *jobs);
+    // TODO: Add your data members
+public:
+    QuitCommand(const char *cmd_line);
 
     virtual ~QuitCommand() {
     }
@@ -242,6 +257,12 @@ public:
 class SmallShell {
 private:
     // TODO: Add your data members
+    std::string prompt = "smash";
+    char* lastPwd = nullptr;
+    JobsList* jobs = nullptr;
+    std::unordered_map<std::string, std::string>* aliases = nullptr;
+    // might have to add vector to keep insertion order
+    // WE DO HAVE TO ADD SOMETHING TO KEEP INSERTION ORDER!!!
     SmallShell();
 
 public:
@@ -261,6 +282,21 @@ public:
     void executeCommand(const char *cmd_line);
 
     // TODO: add extra methods as needed
+    void run();
+
+    std::string getPrompt() const;
+    void chPrompt(const std::string& newPrompt);
+
+    char* getLastPwd () const;
+    void chLastPwd (char* pwd);
+
+    void printJobs() const;
+
+    void printAliases() const;
+    bool checkAliasExist(const std::string& alias) const;
+    void addAlias(const std::string& alias, const std::string& cmd);
+    void removeAlias(const std::string& alias);
+    std::string returnCommand(const std::string& alias) const;
 };
 
 #endif //SMASH_COMMAND_H_
