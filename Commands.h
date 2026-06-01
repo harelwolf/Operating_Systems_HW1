@@ -11,8 +11,8 @@
 
 class Command {
     // TODO: Add your data members
-    char* argv[COMMAND_MAX_ARGS];
-    int argc = 0;
+
+
 public:
     Command(const char *cmd_line);
 
@@ -23,9 +23,14 @@ public:
     //virtual void prepare();
     //virtual void cleanup();
     // TODO: Add your extra methods if needed
-    void getArgs(const char *cmd_line);
+    //void getArgs(const char *cmd_line);
     int getArgc() const {return argc;}
     char* getArgv(int i) {return argv[i];}
+    //std::string getRaw() const {return raw;}
+
+    char* argv[COMMAND_MAX_ARGS];
+    int argc = 0;
+    char raw[COMMAND_MAX_LENGTH];
 };
 
 class BuiltInCommand : public Command {
@@ -37,7 +42,8 @@ public:
 
 class ExternalCommand : public Command {
 public:
-    ExternalCommand(const char *cmd_line);
+    bool background = 0;
+    ExternalCommand(const char *cmd_line, bool background);
 
     virtual ~ExternalCommand() {
     }
@@ -150,19 +156,33 @@ public:
     void execute() override;
 };
 
-class JobsList {
-public:
-    class JobEntry {
-        // TODO: Add your data members
-    };
-
+class JobEntry {
     // TODO: Add your data members
+    int job_id;
+    std::string og_cmd_line; // unsure how to provide raw since im already trimming the cmd_line
+    // maybe we add it in main shell loop?
+    pid_t pid;
+    // bool isStopped; // unsure about this
+
 public:
-    JobsList();
+    JobEntry(int id, std::string cmd_line, pid_t pid);
+    ~JobEntry() = default;
 
-    ~JobsList();
+    int getId () const {return job_id;}
+    std::string getCmdLine() const {return og_cmd_line;}
+    pid_t getPid() const {return pid;}
+};
 
-    void addJob(Command *cmd, bool isStopped = false);
+class JobsList {
+    // TODO: Add your data members
+    std::vector<JobEntry> jobs;
+    int max_id = 1;
+public:
+    JobsList() = default;
+
+    ~JobsList() = default;
+
+    void addJob(Command *cmd, pid_t pid, bool isStopped = false);
 
     void printJobsList();
 
@@ -174,9 +194,13 @@ public:
 
     void removeJobById(int jobId);
 
-    JobEntry *getLastJob(int *lastJobId);
+    JobEntry *getLastJob();
 
     JobEntry *getLastStoppedJob(int *jobId);
+
+    bool isEmpty() const;
+    int countJobs() const;
+    void updateMaxId();
 
     // TODO: Add extra methods or modify exisitng ones as needed
 };
@@ -184,7 +208,7 @@ public:
 class JobsCommand : public BuiltInCommand {
     // TODO: Add your data members
 public:
-    JobsCommand(const char *cmd_line, JobsList *jobs);
+    JobsCommand(const char *cmd_line);
 
     virtual ~JobsCommand() {
     }
@@ -195,7 +219,7 @@ public:
 class KillCommand : public BuiltInCommand {
     // TODO: Add your data members
 public:
-    KillCommand(const char *cmd_line, JobsList *jobs);
+    KillCommand(const char *cmd_line);
 
     virtual ~KillCommand() {
     }
@@ -206,7 +230,7 @@ public:
 class ForegroundCommand : public BuiltInCommand {
     // TODO: Add your data members
 public:
-    ForegroundCommand(const char *cmd_line, JobsList *jobs);
+    ForegroundCommand(const char *cmd_line);
 
     virtual ~ForegroundCommand() {
     }
@@ -259,10 +283,10 @@ private:
     // TODO: Add your data members
     std::string prompt = "smash";
     char* lastPwd = nullptr;
-    JobsList* jobs = nullptr;
     std::unordered_map<std::string, std::string>* aliases = nullptr;
     // might have to add vector to keep insertion order
     // WE DO HAVE TO ADD SOMETHING TO KEEP INSERTION ORDER!!!
+    pid_t foreground_pid = 0;
     SmallShell();
 
 public:
@@ -290,13 +314,16 @@ public:
     char* getLastPwd () const;
     void chLastPwd (char* pwd);
 
-    void printJobs() const;
+    JobsList* jobs = nullptr;
 
     void printAliases() const;
     bool checkAliasExist(const std::string& alias) const;
     void addAlias(const std::string& alias, const std::string& cmd);
     void removeAlias(const std::string& alias);
-    std::string returnCommand(const std::string& alias) const;
+    std::string returnCommand(const std::string& alias) const; // command of alias
+
+    void setForegroundPid(pid_t pid) {foreground_pid = pid;}
+    pid_t getForegroundPid() const {return foreground_pid;}
 };
 
 #endif //SMASH_COMMAND_H_
