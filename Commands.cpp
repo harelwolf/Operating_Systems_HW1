@@ -11,12 +11,12 @@
 #include <regex>
 #include <fcntl.h>
 #include <sys/utsname.h>
-#include <sys/sysinfo.h>
 #include <time.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
-#include <dirent.h>
 #include <pwd.h>
+#include <ftw.h>
+#include <dirent.h>
+#include <syscall.h>
 
 using namespace std;
 
@@ -28,6 +28,50 @@ const std::vector<std::string> RESERVED = {"chprompt", "showpid", "pwd", "cd", "
 #define BUFFER_SIZE 1024
 #define LARGER_BUFFER_SIZE 4096
 extern char** __environ;
+
+
+
+struct UsbDevice {
+    int devnum_val;
+    std::string devnum;
+    std::string vendor;
+    std::string product;
+    std::string manufacturer;
+    std::string product_name;
+    std::string power;
+};
+
+std::string readSysfsAttribute(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd == -1) {
+        perror("smash error: open failed");
+        return "N/A";
+    }
+
+    char buf[256];
+    ssize_t nread;
+    if ((nread = read(fd, buf, sizeof(buf) - 1)) == -1) {
+        perror("smash error: read failed");
+    }
+    close(fd);
+
+    if (nread <= 0) {
+        return "N/A";
+    }
+    buf[nread] = '\0';
+
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+        s.pop_back();
+    }
+    while (!s.empty() && s.front() == ' ') {
+        s.erase(0, 1);
+    }
+
+    return s.empty() ? "N/A" : s;
+}
+
+
 
 #if 0
 #define FUNC_ENTRY()  \
@@ -93,12 +137,12 @@ void _removeBackgroundSign(char *cmd_line) {
 
 // TODO: Add your implementation for classes in Commands.h
 Command::Command(const char *cmd_line) {
-    //getArgs(cmd_line);
     strcpy(raw, cmd_line);
-    if (_isBackgroundCommand(raw)) {
-        _removeBackgroundSign(raw);
+    strcpy(clean, cmd_line);
+    if (_isBackgroundCommand(clean)) {
+        _removeBackgroundSign(clean);
     }
-    argc = _parseCommandLine(_trim(string(raw)).c_str(), argv);
+    argc = _parseCommandLine(_trim(string(cmd_line)).c_str(), argv);
 }
 Command::~Command() {
     for (int i = 0; i < argc; i++) {
@@ -155,6 +199,16 @@ DiskUsageCommand::DiskUsageCommand(const char *cmd_line) : Command(cmd_line) {
 WhoAmICommand::WhoAmICommand(const char *cmd_line) : Command(cmd_line) {
 }
 
+RedirectionCommand::RedirectionCommand(const char *cmd_line, bool append)
+    : Command(cmd_line), to_append(append) {
+}
+
+PipeCommand::PipeCommand(const char *cmd_line, bool redirct)
+    : Command(cmd_line), stderr_redirct(redirct) {
+}
+
+USBInfoCommand::USBInfoCommand(const char *cmd_line) : Command(cmd_line) {
+}
 
 
 
@@ -165,25 +219,24 @@ WhoAmICommand::WhoAmICommand(const char *cmd_line) : Command(cmd_line) {
 
 void ShowPidCommand::execute() {
     std::cout << "smash pid is " << getpid() << std::endl;
-
-    // ADD ERROR HANDLING FOR SYSCALL
 }
 
 void GetCurrDirCommand::execute() {
     char buf[PATH_MAX];
-    std::cout << getcwd(buf, PATH_MAX) << std::endl;
-
-    // ADD ERROR HANDLING FOR SYSCALL
+    if (getcwd(buf, PATH_MAX) == NULL) {
+        perror("smash error: getcwd failed");
+    }
+    std::cout << buf << std::endl;
 }
 
 void ChPromptCommand::execute() {
     SmallShell &smash = SmallShell::getInstance();
 
-    if (getArgc() == 1) {
+    if (argc == 1) {
         smash.chPrompt(std::string("smash"));
     }
     else {
-        smash.chPrompt(std::string(getArgv(1)));
+        smash.chPrompt(std::string(argv[1]));
     }
 }
 
@@ -193,13 +246,13 @@ void ChangeDirCommand::execute() {
     char* currPwd = new char[PATH_MAX];
     getcwd(currPwd, PATH_MAX);
 
-    if (getArgc() == 1) {
+    if (argc == 1) {
         return;
     }
-    if (getArgc() > 2) {
+    if (argc > 2) {
         std::cerr << "smash error: cd: too many arguments" << std::endl;
     }
-    else if (string(getArgv(1)) == "-") {
+    else if (string(argv[1]) == "-") {
         if (smash.getLastPwd() == nullptr) {
             std::cerr << "smash error: cd: OLDPWD not set" << std::endl;
         }
@@ -209,26 +262,23 @@ void ChangeDirCommand::execute() {
                 smash.chLastPwd(currPwd);
             }
             else {
-                // ADD ERROR HANDLING FOR SYSCALL
+                perror("smash error: chdir failed");
             }
         }
     }
     else {
-        if (chdir(getArgv(1)) == 0) {
+        if (chdir(argv[1]) == 0) {
             delete smash.getLastPwd();
             smash.chLastPwd(currPwd);
         }
         else {
-            // ADD ERROR HANDLING FOR SYSCALL
+            perror("smash error: chdir failed");
         }
     }
 }
 
 void JobsCommand::execute() {
     SmallShell &smash = SmallShell::getInstance();
-
-    //std::cout << "hello" << std::endl;
-
     smash.jobs->printJobsList();
 }
 
@@ -237,7 +287,7 @@ void ForegroundCommand::execute() {
 
     std::regex pattern(R"(fg(?:\s+([0-9]+))?$)");
     std::smatch matches;
-    std::string str = raw;
+    std::string str = clean;
 
     if (!std::regex_match(str, matches, pattern)) {
         std::cerr << "smash error: fg: invalid arguments" << std::endl;
@@ -246,12 +296,12 @@ void ForegroundCommand::execute() {
         if (matches[1].matched) {
             JobEntry* job = smash.jobs->getJobById(stoi(matches[1]));
             if (job == nullptr) {
-                std::cerr << "smash error: fg: job-id" << matches[1] << " does not exist" << std::endl;
+                std::cerr << "smash error: fg: job-id " << matches[1] << " does not exist" << std::endl;
             }
             else {
+                std::cout << job->getCmdLine() << " " << job->getPid() << std::endl;
                 int status;
                 if (waitpid(job->getPid(), &status, 0) == -1) {
-                    // handle error
                     perror("smash error: waitpid failed");
                 }
                 smash.jobs->removeJobById(stoi(matches[1]));
@@ -262,9 +312,9 @@ void ForegroundCommand::execute() {
         }
         else {
             JobEntry* job = smash.jobs->getLastJob();
+            std::cout << job->getCmdLine() << " " << job->getPid() << std::endl;
             int status;
             if (waitpid(job->getPid(), &status, 0) == -1) {
-                // handle error
                 perror("smash error: waitpid failed");
             }
         }
@@ -274,11 +324,11 @@ void ForegroundCommand::execute() {
 void QuitCommand::execute() {
     SmallShell &smash = SmallShell::getInstance();
 
-    if (getArgc() > 1 && string(getArgv(1)) == "kill") {
-        std::cout << smash.getPrompt() << ": sending SIGKILL to " << smash.jobs->countJobs() << " jobs:" << std::endl;
+    if (argc > 1 && string(argv[1]) == "kill") {
+        std::cout << smash.getPrompt() << ": sending SIGKILL signal to " << smash.jobs->countJobs() << " jobs:" << std::endl;
         smash.jobs->killAllJobs();
     }
-    exit(0); // unsure about this value
+    exit(0);
 }
 
 void KillCommand::execute() {
@@ -286,7 +336,7 @@ void KillCommand::execute() {
 
     std::regex pattern(R"(kill\s+(-[0-9]+)\s+([0-9]+)$)");
     std::smatch matches;
-    std::string str = raw;
+    std::string str = clean;
 
     if (!std::regex_match(str, matches, pattern)) {
         std::cerr << "smash error: kill: invalid arguments" << std::endl;
@@ -299,7 +349,7 @@ void KillCommand::execute() {
         else {
             std::cout << "signal number " << matches[1] << " was sent to pid " << job->getPid() << std::endl;
             if (kill(job->getPid(), stoi(matches[1])) == -1) {
-                // handle error
+                perror("smash error: kill failed");
             }
             smash.jobs->removeJobById(job->getId());
         }
@@ -309,14 +359,13 @@ void KillCommand::execute() {
 void AliasCommand::execute() {
     SmallShell &smash = SmallShell::getInstance();
 
-    if (getArgc() == 1) {
+    if (argc == 1) {
         smash.printAliases();
     }
     else {
-        // parse the given alias
         std::regex pattern(R"(alias ([a-zA-Z0-9_]+)='([^']*)'$)");
         std::smatch matches;
-        std::string str = raw;
+        std::string str = clean;
 
         if (!std::regex_match(str, matches, pattern)) {
             std::cerr << "smash error: alias: invalid alias format" << std::endl;
@@ -334,30 +383,33 @@ void AliasCommand::execute() {
 void UnAliasCommand::execute() {
     SmallShell &smash = SmallShell::getInstance();
 
-    if (getArgc() == 1) {
+    if (argc == 1) {
         std::cerr << "smash error: unalias: not enough arguments" << std::endl;
     }
     else {
-        for (int i = 1; i < getArgc(); i++) {
-            if (!smash.checkAliasExist(getArgv(i))) {
-                std::cerr << "smash error: unalias: " << getArgv(i) << " alias does not exist" << std::endl;
+        for (int i = 1; i < argc; i++) {
+            if (!smash.checkAliasExist(argv[i])) {
+                std::cerr << "smash error: unalias: " << argv[i] << " alias does not exist" << std::endl;
             }
             else {
-                smash.removeAlias(getArgv(i));
+                smash.removeAlias(argv[i]);
             }
         }
     }
 }
 
 void UnSetEnvCommand::execute() {
-    if (getArgc() == 1) {
+    if (argc == 1) {
         std::cerr << "smash error: unsetenv: not enough arguments" << std::endl;
     }
     else {
         // opening environ file
-        int pid = getpid(); // add syscall error handling
+        int pid = getpid();
         std::string path = "/proc/" + to_string(pid) + "/environ";
-        int fd = open(path.c_str(), O_RDONLY); // add syscall error handling (open)
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd == -1) {
+            perror("smash error: open failed");
+        }
 
         // reading file
         std::string contents;
@@ -367,12 +419,12 @@ void UnSetEnvCommand::execute() {
             contents.append(buf, bytes_read);
         }
         if (bytes_read == -1) {
-            // add syscall error handling (read)
+            perror("smash error: read failed");
         }
 
         // looking for the variables
-        for (int i = 1; i < getArgc(); i++) {
-            std::string target = string(getArgv(i)) + "=";
+        for (int i = 1; i < argc; i++) {
+            std::string target = string(argv[i]) + "=";
             if (contents.find(target) != std::string::npos) {
                 // finding and deleting the env variable
                 for (int j = 0; __environ[j] != nullptr; j++) {
@@ -387,7 +439,7 @@ void UnSetEnvCommand::execute() {
                 }
             }
             else {
-                std::cerr << "smash error: unsetenv: " << getArgv(i) << " does not exist" << std::endl;
+                std::cerr << "smash error: unsetenv: " << argv[i] << " does not exist" << std::endl;
                 break;
             }
         }
@@ -396,29 +448,35 @@ void UnSetEnvCommand::execute() {
     }
 }
 
+// Missing the number of seconds by 1, calculating rounding wrong?
 void SysInfoCommand::execute() {
-    utsname buf;
+    struct utsname buf;
     if (uname(&buf) == -1) {
-        //handle syscall error
+        perror("smash error: uname failed");
     }
 
-    struct sysinfo info;
-    if (sysinfo(&info) == -1) {
-        //handle
-    }
+    time_t boot_time;
+    int fd = open("/proc/stat", O_RDONLY);
 
-    time_t curr_time = time(nullptr);
-    if (curr_time == time_t(-1)) {
-        //handle
+    char fd_buf[4096];
+    ssize_t bytes_read = read(fd, fd_buf, sizeof(fd_buf) - 1);
+    close(fd);
+    fd_buf[bytes_read] = '\0';
+
+    char* btime_ptr = strstr(fd_buf, "btime");
+    if (btime_ptr != nullptr) {
+        long long boot_epoch = 0;
+        if (sscanf(btime_ptr, "btime %lld", &boot_epoch) == 1) {
+            boot_time = (time_t)boot_epoch;
+        }
     }
-    curr_time = curr_time - info.uptime;
-    std::tm* boot_time = std::localtime(&curr_time);
+    std::tm* boot_time_print = std::localtime(&boot_time);
 
     std::cout << "System: " << buf.sysname << std::endl;
     std::cout << "Hostname: " << buf.nodename << std::endl;
     std::cout << "Kernel: " << buf.release << std::endl;
     std::cout << "Architecture: " << buf.machine << std::endl;
-    std::cout << "Boot Time: " << std::put_time(boot_time, "%Y-%m-%d %H:%M:%S") << std::endl;
+    std::cout << "Boot Time: " << std::put_time(boot_time_print, "%Y-%m-%d %H:%M:%S") << std::endl;
 }
 
 void ExternalCommand::execute() {
@@ -426,13 +484,13 @@ void ExternalCommand::execute() {
     bool complex_flag = false;
 
     // checking if command is complex
-    if (string(raw).find_first_of("*?") != std::string::npos) {
+    if (string(clean).find_first_of("*?") != std::string::npos) {
         complex_flag = true;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
-        // handle error
+        perror("smash error: fork failed");
     }
 
     // running the child
@@ -440,8 +498,7 @@ void ExternalCommand::execute() {
         setpgrp();
         if (complex_flag == false) {
             if (execvp(argv[0], argv) == -1) {
-                // handle error
-
+                perror("smash error: execvp failed");
                 exit(1);
             }
         }
@@ -450,11 +507,10 @@ void ExternalCommand::execute() {
             char* new_args[4];
             new_args[0] = (char*)("/bin/bash");
             new_args[1] = (char*)("-c");
-            new_args[2] = raw;
+            new_args[2] = clean;
             new_args[3] = nullptr;
             if (execv(new_args[0], new_args) == -1) {
-                // handle error
-
+                perror("smash error: execv failed");
                 exit(1);
             }
         }
@@ -470,7 +526,6 @@ void ExternalCommand::execute() {
 
             int status;
             if (waitpid(pid, &status, 0) == -1) {
-                // handle error
                 perror("smash error: waitpid failed");
             }
 
@@ -479,7 +534,12 @@ void ExternalCommand::execute() {
     }
 }
 
-long long getDirectorySize(std::string path);
+static long long global_total_bytes = 0;
+
+int du_callback(const char* fpath, const struct stat* stat_buf, int tflag, struct FTW* ftw_buf) {
+    global_total_bytes += stat_buf->st_size;
+    return 0;
+}
 
 void DiskUsageCommand::execute() {
     std::string path;
@@ -495,12 +555,16 @@ void DiskUsageCommand::execute() {
         return;
     }
 
-    long long total_bytes = getDirectorySize(path);
+    global_total_bytes = 0;
+    if (nftw(path.c_str(), du_callback, 20, FTW_PHYS) == -1) {
+        perror("smash error: nftw failed");
+        return;
+    }
 
-    long long total_kb = (total_bytes + 1023) / 1024;
-
+    long long total_kb = (global_total_bytes + 1023) / 1024;
     std::cout << "Total disk usage: " << total_kb << " KB" << std::endl;
 }
+
 
 void WhoAmICommand::execute() {
     uid_t uid = getuid();
@@ -518,6 +582,196 @@ void WhoAmICommand::execute() {
     std::cout << pw->pw_dir << std::endl;
 }
 
+void RedirectionCommand::execute() {
+    std::string cmd_s = _trim(std::string(clean));
+    std::string seperator = to_append ? ">>" : ">";
+
+    size_t seperator_pos = cmd_s.find(seperator);
+
+    std::string left_cmd = _trim(cmd_s.substr(0, seperator_pos));
+    std::string file_path = _trim(cmd_s.substr(seperator_pos + seperator.length()));
+
+    if (!file_path.empty() && file_path.back() == '&') {
+        file_path.pop_back();
+        file_path = _trim(file_path);
+    }
+
+    // saving original terminal to restore later
+    int screen_fd = dup(1);
+    if (screen_fd == -1) {
+        perror("smash error: dup failed");
+        return;
+    }
+
+    int file_fd;
+    if (to_append) {
+        file_fd = open(file_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0666);
+    }
+    else {
+        file_fd = open(file_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
+
+    if (file_fd == -1) {
+        perror("smash error: open failed");
+        close(screen_fd);
+        return;
+    }
+
+    // changing stdout to file
+    if (dup2(file_fd, 1) == -1) {
+        perror("smash error: dup2 failed");
+        close(file_fd);
+        close(screen_fd);
+        return;
+    }
+    close(file_fd);
+
+    Command* command_to_redirect = SmallShell::getInstance().CreateCommand(left_cmd.c_str());
+    if (command_to_redirect != nullptr) {
+        command_to_redirect->execute();
+        delete command_to_redirect;
+    }
+
+    // changing back to terminal
+    if (dup2(screen_fd, 1) == -1) {
+        perror("smash error: restoration dup2 failed");
+    }
+    close(screen_fd);
+}
+
+void PipeCommand::execute() {
+    std::string cmd_s = _trim(std::string(clean));
+    std::string seperator = stderr_redirct ? "|&" : "|";
+
+    size_t seperator_pos = cmd_s.find(seperator);
+    std::string cmd1_str = _trim(cmd_s.substr(0, seperator_pos));
+    std::string cmd2_str = _trim(cmd_s.substr(seperator_pos + seperator.length()));
+
+    // creating the pipe
+    int pfd[2];
+    if (pipe(pfd) == -1) {
+        perror("smash error: pipe failed");
+        return;
+    }
+
+    // forking left command (writer)
+    // maybe they expect us to not fork left command and run it in smash shell? unsure
+    pid_t pid1 = fork();
+    if (pid1 == -1) {
+        perror("smash error: fork failed");
+        close(pfd[0]); close(pfd[1]);
+        return;
+    }
+
+    // child 1
+    if (pid1 == 0) {
+        setpgrp();
+
+        int target_fd = stderr_redirct ? 2 : 1; // 2 is stderr, 1 is stdout
+        dup2(pfd[1], target_fd);
+
+        close(pfd[0]);
+        close(pfd[1]);
+
+        Command* cmd1 = SmallShell::getInstance().CreateCommand(cmd1_str.c_str());
+        if (cmd1 != nullptr) {
+            cmd1->execute();
+            delete cmd1;
+        }
+        exit(0);
+    }
+
+    // forking right command (reader)
+    pid_t pid2 = fork();
+    if (pid2 == -1) {
+        perror("smash error: fork failed");
+        close(pfd[0]); close(pfd[1]);
+        return;
+    }
+
+    // child 2
+    if (pid2 == 0) {
+        setpgrp();
+
+        dup2(pfd[0], 0); // 0 is standard input
+
+        close(pfd[0]);
+        close(pfd[1]);
+
+        Command* cmd2 = SmallShell::getInstance().CreateCommand(cmd2_str.c_str());
+        if (cmd2 != nullptr) {
+            cmd2->execute();
+            delete cmd2;
+        }
+        exit(0);
+    }
+
+    close(pfd[0]);
+    close(pfd[1]);
+
+    waitpid(pid1, nullptr, 0);
+    waitpid(pid2, nullptr, 0);
+}
+
+void USBInfoCommand::execute() {
+    std::vector<UsbDevice> discovered_devices;
+
+    int fd = open("/sys/bus/usb/devices", O_RDONLY | O_DIRECTORY);
+    if (fd == -1) {
+        std::cerr << "smash error: usbinfo: no USB devices found" << std::endl;
+        return;
+    }
+
+    char buf[4096];
+    long nread;
+
+    while ((nread = syscall(SYS_getdents64, fd, buf, sizeof(buf))) > 0) {
+        long buf_pos = 0;
+        while (buf_pos < nread) {
+            struct dirent* d = (struct dirent*)(buf + buf_pos);
+            std::string name = d->d_name;
+
+            if (name != "." && name != ".." && name.find(':') == std::string::npos) {
+                std::string base_path = "/sys/bus/usb/devices/" + name;
+                std::string devnum_str = readSysfsAttribute(base_path + "/devnum");
+
+                if (devnum_str != "N/A") {
+                    UsbDevice dev;
+                    dev.devnum = devnum_str;
+                    dev.devnum_val = std::stoi(devnum_str);
+
+                    dev.vendor = readSysfsAttribute(base_path + "/idVendor");
+                    dev.product = readSysfsAttribute(base_path + "/idProduct");
+                    dev.manufacturer = readSysfsAttribute(base_path + "/manufacturer");
+                    dev.product_name = readSysfsAttribute(base_path + "/product");
+
+                    std::string power_raw = readSysfsAttribute(base_path + "/bMaxPower");
+                    dev.power = (power_raw != "N/A") ? ("MaxPower: " + power_raw) : "MaxPower: N/A";
+
+                    discovered_devices.push_back(dev);
+                }
+            }
+            buf_pos += d->d_reclen;
+        }
+    }
+    close(fd);
+
+    if (discovered_devices.empty()) {
+        std::cerr << "smash error: usbinfo: no USB devices found" << std::endl;
+        return;
+    }
+
+    std::sort(discovered_devices.begin(), discovered_devices.end(),
+              [](const UsbDevice& a, const UsbDevice& b) {
+                  return a.devnum_val < b.devnum_val;
+              });
+
+    for (const auto& dev : discovered_devices) {
+        std::cout << "Device " << dev.devnum << ": ID " << dev.vendor << ":" << dev.product
+                  << " " << dev.manufacturer << " " << dev.product_name
+                  << " " << dev.power << std::endl;
+    }
+}
 
 
 
@@ -525,14 +779,19 @@ void WhoAmICommand::execute() {
 
 
 
-SmallShell::SmallShell() : aliases(new unordered_map<std::string, std::string>), jobs(new JobsList) {
+
+
+SmallShell::SmallShell() : aliases(new unordered_map<std::string, std::string>)
+, aliases_insertion_order(new vector<std::string>), jobs(new JobsList) {
     // TODO: add your implementation
 }
 
 SmallShell::~SmallShell() {
     // TODO: add your implementation
     delete aliases;
+    delete aliases_insertion_order;
     delete jobs;
+    delete lastPwd;
 }
 
 /**
@@ -541,14 +800,35 @@ SmallShell::~SmallShell() {
 Command *SmallShell::CreateCommand(const char *cmd_line) {
     // For example:
     string cmd_s = _trim(string(cmd_line));
+
     string firstWord = cmd_s.substr(0, cmd_s.find_first_of(" \n"));
 
-    // unsure if needs to be before the removal of background sign
-    // cases of "xd&" and "xd &" are different
+    // Redirection:
+    if (firstWord != "alias") {
+        // IO
+        if (std::string(cmd_line).find(">>") != std::string::npos) {
+            return new RedirectionCommand(cmd_line, true);
+        }
+        if (std::string(cmd_line).find(">") != std::string::npos) {
+            return new RedirectionCommand(cmd_line, false);
+        }
+
+        // Pipe
+        if (std::string(cmd_line).find("|&") != std::string::npos) {
+            return new PipeCommand(cmd_line, true); // true = redirect stderr
+        }
+        if (std::string(cmd_line).find("|") != std::string::npos) {
+            return new PipeCommand(cmd_line, false); // false = redirect stdout
+        }
+    }
+
+    firstWord = cmd_s.substr(0, cmd_s.find_first_of(" \n&|>"));
+
+    // Alias
     if (checkAliasExist(firstWord)) {
         std::string new_cmd_line = string(cmd_line);
         std::string alias_cmd = returnCommand(firstWord);
-        new_cmd_line.replace(new_cmd_line.find(firstWord), firstWord.length(), alias_cmd);
+        new_cmd_line.replace(0, firstWord.length(), alias_cmd);
 
         Command* new_command = CreateCommand(new_cmd_line.c_str());
         if (new_command != nullptr) {
@@ -557,79 +837,90 @@ Command *SmallShell::CreateCommand(const char *cmd_line) {
         return new_command;
     }
 
-    bool background_flag = false;
-    if (_isBackgroundCommand(cmd_line)) {
-        background_flag = true;
+    // Background
+    bool background_flag = _isBackgroundCommand(cmd_line);
+    std::string clean_cmd_s = cmd_s;
+    if (background_flag) {
         char* cmd_mutable = strdup(cmd_line);
         _removeBackgroundSign(cmd_mutable);
+        clean_cmd_s = _trim(string(cmd_mutable));
 
-        cmd_s = _trim(string(cmd_mutable));
-        firstWord = cmd_s.substr(0, cmd_s.find_first_of(" \n"));
         free(cmd_mutable);
+        firstWord = clean_cmd_s.substr(0, clean_cmd_s.find_first_of(" \n\t&|>"));
     }
 
+    Command* cmd = nullptr;
 
+    // Standard / Built-in
     if (firstWord == "chprompt") {
-        return new ChPromptCommand(cmd_line);
+        cmd = new ChPromptCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "showpid") {
-        return new ShowPidCommand(cmd_line);
+    else if (firstWord == "showpid") {
+        cmd = new ShowPidCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "pwd") {
-        return new GetCurrDirCommand(cmd_line);
+    else if (firstWord == "pwd") {
+        cmd = new GetCurrDirCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "cd") {
-        return new ChangeDirCommand(cmd_line);
+    else if (firstWord == "cd") {
+        cmd = new ChangeDirCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "jobs") {
-        return new JobsCommand(cmd_line);
+    else if (firstWord == "jobs") {
+        cmd = new JobsCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "fg") {
-        return new ForegroundCommand(cmd_line);
+    else if (firstWord == "fg") {
+        cmd = new ForegroundCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "quit") {
-        return new QuitCommand(cmd_line);
+    else if (firstWord == "quit") {
+        cmd = new QuitCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "kill") {
-        return new KillCommand(cmd_line);
+    else if (firstWord == "kill") {
+        cmd = new KillCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "alias") {
-        return new AliasCommand(cmd_line);
+    else if (firstWord == "alias") {
+        cmd = new AliasCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "unalias") {
-        return new UnAliasCommand(cmd_line);
+    else if (firstWord == "unalias") {
+        cmd = new UnAliasCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "unsetenv") {
-        return new UnSetEnvCommand(cmd_line);
+    else if (firstWord == "unsetenv") {
+        cmd = new UnSetEnvCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "sysinfo") {
-        return new SysInfoCommand(cmd_line);
+    else if (firstWord == "sysinfo") {
+        cmd = new SysInfoCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "du") {
-        return new DiskUsageCommand(cmd_line);
+    else if (firstWord == "du") {
+        cmd = new DiskUsageCommand(clean_cmd_s.c_str());
     }
 
-    if (firstWord == "whoami") {
-        return new WhoAmICommand(cmd_line);
+    else if (firstWord == "whoami") {
+        cmd = new WhoAmICommand(clean_cmd_s.c_str());
+    }
+
+    else if (firstWord == "usbinfo") {
+        cmd = new USBInfoCommand(clean_cmd_s.c_str());
     }
 
     else {
-        return new ExternalCommand(cmd_line, background_flag);
+        cmd = new ExternalCommand(clean_cmd_s.c_str(), background_flag);
     }
 
-    return nullptr;
+    if (cmd != nullptr) {
+        strcpy(cmd->raw, cmd_line);
+    }
+
+    return cmd;
 }
 
 void SmallShell::executeCommand(const char *cmd_line) {
@@ -674,8 +965,8 @@ void SmallShell::printAliases() const {
     if (aliases == nullptr) {
         return;
     }
-    for (auto& [alias, cmd] : *aliases) {
-        std::cout << alias << "='" << cmd << "'" << std::endl;
+    for (auto& alias : *aliases_insertion_order) {
+        std::cout << alias << "='" << returnCommand(alias) << "'" << std::endl;
     }
 }
 
@@ -685,10 +976,18 @@ bool SmallShell::checkAliasExist(const std::string& alias) const {
 
 void SmallShell::addAlias(const std::string& alias, const std::string& cmd) {
     (*aliases)[alias] = cmd;
+    aliases_insertion_order->emplace_back(alias);
 }
 
 void SmallShell::removeAlias(const std::string &alias) {
     aliases->erase(alias);
+    for (auto it = aliases_insertion_order->begin(); it != aliases_insertion_order->end();) {
+        if (*it == alias) {
+            aliases_insertion_order->erase(it);
+            break;
+        }
+        ++it;
+    }
 }
 
 std::string SmallShell::returnCommand(const std::string &alias) const {
@@ -719,7 +1018,7 @@ void JobsList::removeFinishedJobs() {
         }
         else if (result == -1) {
             it = jobs.erase(it);
-            // handle error i think
+            perror("smash error: waitpid failed");
         }
         else {
             ++it;
@@ -740,7 +1039,7 @@ void JobsList::killAllJobs() {
     for (auto& job : jobs) {
         std::cout << job.getPid() << ": " << job.getCmdLine() << std::endl;
         if (kill(job.getPid(), SIGKILL) == -1) {
-            // handle error
+            perror("smash error: kill failed");
         }
     }
 }
@@ -784,62 +1083,3 @@ void JobsList::updateMaxId() {
 JobEntry *JobsList::getLastJob() {
     return &jobs.back();
 }
-
-
-long long getDirectorySize(std::string path) {
-    long long total_bytes = 0;
-
-    struct stat stat_local;
-    if (lstat(path.c_str(), &stat_local) == -1) {
-        // maybe handle error?
-        return 0;
-    }
-    total_bytes += stat_local.st_size;
-
-    if (S_ISDIR(stat_local.st_mode) && !S_ISLNK(stat_local.st_mode)) {
-        int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY);
-        if (fd == -1) {
-            // again maybe handle error?
-            return total_bytes;
-        }
-
-        char buf[LARGER_BUFFER_SIZE];
-        long nread;
-        while ((nread = syscall(SYS_getdents64, fd, buf, sizeof(buf))) > 0) {
-            long buf_pos = 0;
-            while (buf_pos < nread) {
-                struct dirent* d = (struct dirent*)(buf + buf_pos);
-                std::string name = d->d_name;
-
-                if (name != "." && name != "..") {
-                    std::string sub_path = path;
-                    if (sub_path.back() != '/') {
-                        sub_path += "/";
-                    }
-                    sub_path += name;
-
-                    total_bytes += getDirectorySize(sub_path);
-                }
-                buf_pos += d->d_reclen;
-            }
-        }
-        close(fd);
-    }
-
-    return total_bytes;
-}
-
-
-
-
-
-/* THINGS TO DO
- * add all the missing error handlers
- * add the Map <-> Vector for the aliases so they print in insertion order
- * add IO and PIPES
- * add bonus USBINFO
- *
- * RUN THE GOD DAMN TESTS
- * i dont remember anything else
- * go over all the comments i left laying around
- * */

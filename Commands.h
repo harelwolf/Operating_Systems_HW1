@@ -23,14 +23,11 @@ public:
     //virtual void prepare();
     //virtual void cleanup();
     // TODO: Add your extra methods if needed
-    //void getArgs(const char *cmd_line);
-    int getArgc() const {return argc;}
-    char* getArgv(int i) {return argv[i];}
-    //std::string getRaw() const {return raw;}
-
+    char raw[COMMAND_MAX_LENGTH];
+    char clean[COMMAND_MAX_LENGTH];
+protected:
     char* argv[COMMAND_MAX_ARGS];
     int argc = 0;
-    char raw[COMMAND_MAX_LENGTH];
 };
 
 class BuiltInCommand : public Command {
@@ -41,8 +38,8 @@ public:
 };
 
 class ExternalCommand : public Command {
+    bool background = false;
 public:
-    bool background = 0;
     ExternalCommand(const char *cmd_line, bool background);
 
     virtual ~ExternalCommand() {
@@ -54,8 +51,9 @@ public:
 
 class RedirectionCommand : public Command {
     // TODO: Add your data members
+    bool to_append = false;
 public:
-    explicit RedirectionCommand(const char *cmd_line);
+    explicit RedirectionCommand(const char *cmd_line, bool append);
 
     virtual ~RedirectionCommand() {
     }
@@ -65,8 +63,9 @@ public:
 
 class PipeCommand : public Command {
     // TODO: Add your data members
+    bool stderr_redirct = false;
 public:
-    PipeCommand(const char *cmd_line);
+    PipeCommand(const char *cmd_line, bool redirect);
 
     virtual ~PipeCommand() {
     }
@@ -159,10 +158,8 @@ public:
 class JobEntry {
     // TODO: Add your data members
     int job_id;
-    std::string og_cmd_line; // unsure how to provide raw since im already trimming the cmd_line
-    // maybe we add it in main shell loop?
+    std::string og_cmd_line;
     pid_t pid;
-    // bool isStopped; // unsure about this
 
 public:
     JobEntry(int id, std::string cmd_line, pid_t pid);
@@ -284,8 +281,7 @@ private:
     std::string prompt = "smash";
     char* lastPwd = nullptr;
     std::unordered_map<std::string, std::string>* aliases = nullptr;
-    // might have to add vector to keep insertion order
-    // WE DO HAVE TO ADD SOMETHING TO KEEP INSERTION ORDER!!!
+    std::vector<std::string>* aliases_insertion_order = nullptr;
     pid_t foreground_pid = 0;
     SmallShell();
 
